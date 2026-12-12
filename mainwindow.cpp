@@ -50,6 +50,7 @@
 #include <QScreen>
 #include <QGuiApplication>
 #include <QSettings>
+#include <QPointer>
 #include <QScrollBar>
 #include <QWheelEvent>
 #include <QDialogButtonBox>
@@ -1861,6 +1862,12 @@ void MainWindow::refreshList() {
     std::vector<Task> visible = m_doc.query(query);
     const int total = static_cast<int>(m_doc.tasks().size());
 
+    // 记住滚动位置，重建完再还回去。
+    // 为什么必须有：勾完成、删除、撤销都会走整表重建，而 clear() 会把滚动条
+    // 重置到 0 —— 用户在列表下方勾一个任务，视图会"跳回顶部"，看起来像没勾对。
+    QScrollBar *savedBar = m_taskList->verticalScrollBar();
+    const int savedScroll = savedBar ? savedBar->value() : 0;
+
     // F-007：只有「计划内」要按时间分桶，而且搜索时不分 —— 用户此刻是在找
     // 某个具体任务，插一堆分组头只会碍事。
     const bool groupByBucket = m_useSmartView && m_smartView == SmartView::Planned
@@ -1954,6 +1961,20 @@ void MainWindow::refreshList() {
 
     applyExpansion();
     ensureGlowRunning();
+
+    // 还滚动位置。分两步：
+    //   同步设一次 —— 大多数情况下此时滚动范围已经算好，直接就位、不闪；
+    //   下一轮事件循环再设一次 —— 大列表是隐藏着建的，范围可能要等一次布局
+    //   才更新，只设同步那次会被旧的最大值截断（勾完成时就会退到顶部附近）。
+    if (savedBar && savedScroll > 0) {
+        savedBar->setValue(qMin(savedScroll, savedBar->maximum()));
+        QPointer<QListWidget> keepAlive = m_taskList;
+        QTimer::singleShot(0, m_taskList, [keepAlive, savedScroll]() {
+            if (!keepAlive) return;
+            if (QScrollBar *bar = keepAlive->verticalScrollBar())
+                bar->setValue(qMin(savedScroll, bar->maximum()));
+        });
+    }
 
     // 左侧栏的计数与列表行要跟着一起更新（新建/删除/改状态都会走到这里）。
     if (m_sidebar) m_sidebar->refresh();
@@ -5604,6 +5625,38 @@ static int run() {
             check(moved == rowHeight,
                   QString("滚一格正好滚动一整行（滚了 %1 px，行高 %2 px）")
                       .arg(moved).arg(rowHeight));
+        }
+    }
+
+    // ================= 勾完成不跳回顶部（0.2.2）=================
+    {
+        // 复用上一条造的 60 条任务：滚到中部，勾掉视口中间那一行，
+        // 重建之后滚动位置必须还在原位附近 —— clear() 会把滚动条打回 0，
+        // 这就是「在列表下方勾完成，视图跳回顶部」的根因。
+        QScrollBar *bar = window->m_taskList->verticalScrollBar();
+        check(bar && bar->maximum() > 0, "列表可滚动（复用上一条的 60 条任务）");
+        if (bar && bar->maximum() > 0) {
+            bar->setValue(bar->maximum() / 2);
+            QCoreApplication::processEvents();
+            const int before = bar->value();
+            check(before > 0, "已滚动到列表中部");
+
+            QListWidgetItem *mid =
+                window->m_taskList->itemAt(window->m_taskList->viewport()->rect().center());
+            check(mid != nullptr, "视口中间有可点的任务行");
+            if (mid) {
+                const int id = mid->data(Qt::UserRole).toInt();
+                window->toggleDone(id);
+                QCoreApplication::processEvents();
+                QCoreApplication::processEvents();   // 让延后一次的那步还原跑完
+
+                const int after = bar->value();
+                check(after > 0, "勾完成后没有跳回列表顶部");
+                // 行高在 38~56 之间，允许一行以内的偏差（那一行沉底后布局会重排）
+                check(qAbs(after - before) <= 60,
+                      QString("勾完成后滚动位置基本不变（前 %1 px，后 %2 px）")
+                          .arg(before).arg(after));
+            }
         }
     }
 
